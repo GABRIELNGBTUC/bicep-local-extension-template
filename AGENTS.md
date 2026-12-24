@@ -41,7 +41,7 @@ Resource models live in the `Models/` directory.
 ## Build
 
 ```powershell
-dotnet build BicepLocalExtension.sln
+dotnet build BicepLocalExtension.slnx
 ```
 
 To publish a self-contained single-file binary:
@@ -50,10 +50,10 @@ To publish a self-contained single-file binary:
 dotnet publish BicepLocalExtension/BicepLocalExtension.csproj -c Release -r win-x64
 ```
 
-Or use the provided script:
+Or use the provided script, which publishes for all platforms and then runs `bicep publish-extension` (requires PowerShell 7.4+ and the Bicep CLI). `-Version` stamps the assemblies; `-Target` can be a local path or an ACR reference (`br:<registry>.azurecr.io/<repository>:<version>`):
 
 ```powershell
-.\BicepLocalExtension\Scripts\publish.ps1
+.\BicepLocalExtension\Scripts\publish.ps1 -ProjectNamespace BicepLocalExtension -Version 0.1.0
 ```
 
 ## Testing
@@ -63,37 +63,39 @@ Or use the provided script:
 Unit tests are in `BicepLocalExtension.UnitTests` using MSTest, Moq, and FluentAssertions.
 
 ```powershell
-dotnet test BicepLocalExtension.UnitTests/BicepLocalExtension.UnitTests.csproj
+dotnet test --project BicepLocalExtension.UnitTests/BicepLocalExtension.UnitTests.csproj
 ```
 
 ### Writing new handler tests
 
 When adding a new handler:
 
-1. Inject external dependencies via constructor parameters using interfaces
+1. Inject external dependencies (file system, Azure SDKs, etc.) via constructor parameters using interfaces, placed with their implementations in a `Services/` directory and registered as singletons in `Program.cs`
 2. Create a corresponding `*Tests.cs` in `BicepLocalExtension.UnitTests/Handlers/`
 3. Use `Mock<IYourService>(MockBehavior.Strict)` for injected dependencies
 4. Call `_mockService.VerifyAll()` in `[TestCleanup]`
 
-When building `ResourceSpecification.Properties` for test inputs, serialize with `JsonSerializerDefaults.Web` options so camelCase property names are used.
+When building `ResourceSpecification.Properties` for test inputs, serialize with `JsonSerializerDefaults.Web` options so camelCase property names are used. If the resource is polymorphic, serialize it as the **base type** (e.g. `JsonSerializer.Serialize<MyBaseResource>(derived, options)`) so that the JSON type discriminator is included.
 
 ### Test type generation (gRPC probe)
 
 To test that the extension generates types correctly, use the `BicepLocalExtension.GrpcProbe` console app:
 
-1. Start the extension host:
+The probe starts the extension host itself, because the host only accepts mutual TLS connections from the process that launched it (the certificates are sent through its standard input). Starting the host manually with `dotnet run` fails.
+
+1. Build the solution:
 ```powershell
-dotnet run --project "BicepLocalExtension/BicepLocalExtension.csproj" -- --http 5190
+dotnet build BicepLocalExtension.slnx
 ```
 
 2. Ping to verify connectivity:
 ```powershell
-dotnet run --project "BicepLocalExtension.GrpcProbe/BicepLocalExtension.GrpcProbe.csproj" -- --command ping --address http://localhost:5190
+dotnet run --project "BicepLocalExtension.GrpcProbe/BicepLocalExtension.GrpcProbe.csproj" -- --extension .\BicepLocalExtension\bin\Debug\net11.0\win-x64\BicepLocalExtension.exe --command ping
 ```
 
 3. Retrieve and save the generated type files:
 ```powershell
-dotnet run --project "BicepLocalExtension.GrpcProbe/BicepLocalExtension.GrpcProbe.csproj" -- --command get-type-files --address http://localhost:5190 --output .\type-files
+dotnet run --project "BicepLocalExtension.GrpcProbe/BicepLocalExtension.GrpcProbe.csproj" -- --extension .\BicepLocalExtension\bin\Debug\net11.0\win-x64\BicepLocalExtension.exe --command get-type-files --output .\type-files
 ```
 
 Expected result for `get-type-files`:
@@ -101,7 +103,13 @@ Expected result for `get-type-files`:
 - `Type files returned` greater than `0`
 - If `--output` is used, `index.json` and `types.json` written to the target folder
 
+The probe can also call handlers directly with `create-or-update` and `get`; see `BicepLocalExtension.GrpcProbe/README.md`.
+
 Validate the contents of `types.json` against your model records to confirm all properties are present.
+
+### CI
+
+`.github/workflows/unit-tests.yml` runs the unit tests on every push and pull request.
 
 ## Adding a new resource
 
@@ -133,4 +141,3 @@ Validate the contents of `types.json` against your model records to confirm all 
 
 5. Add unit tests in `BicepLocalExtension.UnitTests/Handlers/MyNewResourceHandlerTests.cs`.
 ````
-

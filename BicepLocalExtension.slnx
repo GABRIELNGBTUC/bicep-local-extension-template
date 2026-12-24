@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="BicepLocalExtension/BicepLocalExtension.csproj" />
+  <Project Path="BicepLocalExtension.SourceGenerator/BicepLocalExtension.SourceGenerator.csproj" />
+  <Project Path="BicepLocalExtension.UnitTests/BicepLocalExtension.UnitTests.csproj" />
+  <Project Path="BicepLocalExtension.GrpcProbe/BicepLocalExtension.GrpcProbe.csproj" />
+</Solution>

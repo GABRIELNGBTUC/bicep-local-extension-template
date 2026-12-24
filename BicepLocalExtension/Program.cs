@@ -2,7 +2,6 @@
 using Azure.Bicep.Types.Concrete;
 using Microsoft.AspNetCore.Builder;
 using Bicep.Local.Extension.Host.Extensions;
-using Bicep.Local.Extension.Types;
 using BicepLocalExtension;
 using BicepLocalExtension.Generator;
 using BicepLocalExtension.Handlers;
@@ -12,15 +11,16 @@ using Microsoft.Extensions.DependencyInjection;
 var builder = WebApplication.CreateBuilder();
 
 builder.AddBicepExtensionHost(args);
-builder.Services
-    .AddBicepExtension(
-        name: "MyExtension",
-        version: "0.0.1",
-        isSingleton: true,
-        typeAssembly: typeof(Program).Assembly)
-        .WithAllResourceHandlers();
-// Comment the block below make use of the built-in generator in the Bicep extension nuget package
-// This custom generator has more features than the 0.38 built-in generator but may contain bugs and comparatively generates a larger index file
+var bicepExtension = builder.Services
+    .AddBicepExtension()
+    .WithDefaults("MyExtension", "0.0.1", isSingleton: true)
+    .WithTypeAssembly(typeof(Program).Assembly)
+    .WithConfigurationType<Configuration>()
+    .WithAllResourceHandlers();
+
+// Comment out the block below to use the built-in generator in the Bicep extension nuget package
+// This custom generator has more features than the built-in generator but may contain bugs and comparatively generates a larger index file
+// It must stay AFTER WithDefaults: the fluent API appends registrations and the last one wins.
 // ******************************************
 var typeDictionary = new Dictionary<Type, Func<TypeBase>>
 {
@@ -35,18 +35,23 @@ foreach (var type in typeDictionary)
     typeFactory.Create(type.Value);
 }
 
-builder.Services.AddSingleton<ITypeDefinitionBuilder>(sp => new CustomTypeGenerator(
-    name: "MyExtension",
-    version: "0.0.1",
-    isSingleton: true,
-    typeof(Configuration),
-    typeFactory,
-    sp.GetRequiredService<ITypeProvider>(),
-    typeDictionary));
+var typeProvider = new CustomTypeProvider(configurationType: typeof(Configuration));
+
+// Called statically: in Azure.Bicep.Local.Extension 0.50.24 the WithTypeProvider(ITypeProvider) overload
+// is missing the 'this' modifier, so it cannot be chained as an extension method.
+IBicepExtensionBuilderExtensions.WithTypeProvider(bicepExtension, typeProvider)
+    .WithTypeDefinitionBuilder(new CustomTypeGenerator(
+        name: "MyExtension",
+        version: "0.0.1",
+        isSingleton: true,
+        typeof(Configuration),
+        typeFactory,
+        typeProvider,
+        typeDictionary));
 // ******************************************
 
 var app = builder.Build();
 
 app.MapBicepExtension();
 
-await app.RunAsync();                   
+await app.RunAsync();

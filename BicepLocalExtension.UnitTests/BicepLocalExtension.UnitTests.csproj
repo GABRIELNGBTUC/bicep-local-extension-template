@@ -1,12 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <IsPackable>false</IsPackable>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <EnableMSTestRunner>true</EnableMSTestRunner>
     <SelfContained>true</SelfContained>
+    <!-- The FluentAssertions skill generation fails the build until the git repository has a first commit (e.g. right after "dotnet new") -->
+    <FluentAssertionsSkill>false</FluentAssertionsSkill>
   </PropertyGroup>
 
   <ItemGroup>
@@ -14,9 +16,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Moq" Version="4.20.72" />
-    <PackageReference Include="FluentAssertions" Version="8.8.0" />
-    <PackageReference Include="MSTest" Version="4.2.3" />
+    <PackageReference Include="Moq" Version="4.21.0" />
+    <PackageReference Include="FluentAssertions" Version="8.12.1" />
+    <PackageReference Include="MSTest" Version="4.5.3" />
   </ItemGroup>
 </Project>
-

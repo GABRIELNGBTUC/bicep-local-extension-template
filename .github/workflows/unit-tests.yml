@@ -1,0 +1,28 @@
+name: Unit Tests
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+    branches: [ "**" ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore BicepLocalExtension.UnitTests/BicepLocalExtension.UnitTests.csproj
+
+      - name: Build
+        run: dotnet build BicepLocalExtension.UnitTests/BicepLocalExtension.UnitTests.csproj --no-restore
+
+      - name: Run tests
+        run: dotnet test --project BicepLocalExtension.UnitTests/BicepLocalExtension.UnitTests.csproj --no-build

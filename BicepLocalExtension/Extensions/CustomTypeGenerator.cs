@@ -21,10 +21,18 @@ public class CustomTypeProvider : ITypeProvider
 {
     private readonly Assembly[] assemblies;
 
-    public CustomTypeProvider(Assembly[]? assemblies = null)
+    public CustomTypeProvider(Assembly[]? assemblies = null, Type? configurationType = null, Type? fallbackType = null)
     {
         this.assemblies = assemblies ?? GetAssembliesInReferenceScope();
+        ConfigurationType = configurationType;
+        FallbackType = fallbackType;
     }
+
+    /// <inheritdoc />
+    public Type? ConfigurationType { get; }
+
+    /// <inheritdoc />
+    public Type? FallbackType { get; }
 
     private static Assembly[] GetAssembliesInReferenceScope()
     {
@@ -98,6 +106,18 @@ public sealed class CustomTypeGenerator : ITypeDefinitionBuilder
         this.typeCache = new ConcurrentDictionary<Type, TypeBase>();
     }
 
+    /// <summary>
+    /// Generates Bicep resource type definitions based on the types provided by the <see cref="ITypeProvider"/>.
+    /// This method inspects the resource types, their properties, and associated attributes to produce
+    /// a <see cref="TypeDefinition"/> containing the serialized type and index metadata for use in Bicep extensions.
+    /// </summary>
+    /// <returns>
+    /// A <see cref="TypeDefinition"/> object containing the JSON representations of the resource types and their index.
+    /// </returns>
+    /// <remarks>
+    /// This method will throw a <see cref="NotImplementedException"/> if a property type is encountered that cannot be mapped
+    /// to a supported Bicep type (e.g., unsupported primitives or collections).
+    /// </remarks>
     public TypeDefinition GenerateTypeDefinition()
     {
         var typesJsonPath = "types.json";
@@ -115,6 +135,7 @@ public sealed class CustomTypeGenerator : ITypeDefinitionBuilder
         var index = new TypeIndex(
             resourceTypes,
             new Dictionary<string, IReadOnlyDictionary<string, IReadOnlyList<CrossFileTypeReference>>>(),
+            [],
             new(name, version, isSingleton, configurationType: config!),
             null);
 
