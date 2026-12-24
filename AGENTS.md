@@ -29,6 +29,19 @@ Resource models live in the `Models/` directory.
 
 - Annotate the type with `[ResourceType("ResourceName")]`
 - Annotate each property with `[ExtendedTypeProperty("Description", flags)]`
+- Supported property types: `string`, `int`, `bool`, enums, classes (including recursive ones), collections implementing `IEnumerable<T>` and `Dictionary<string, T>`. Other value types (`long`, `Guid`, `DateTime`...) throw a `NotImplementedException` when the type files are generated (probe `get-type-files` or `bicep publish-extension`), not when the host starts. Framework classes such as `object` or `Uri` are not rejected, but produce unusable types
+- `int?` and `bool?` accept `null` automatically. For strings, enums (including nullable ones) and classes, set `isNullable: true` in the attribute
+
+#### Polymorphic models
+
+Use `[JsonPolymorphic]` and `[JsonDerivedType]` (see `Models/Configuration.cs`). If the base type also exposes the discriminator as a property, annotate it with `[JsonIgnore]`.
+
+System.Text.Json expects the discriminator to be the first property by default. Handlers that read a polymorphic resource or configuration must override their serializer options:
+
+```csharp
+protected override JsonSerializerOptions SerializerOptions =>
+    field ??= new(base.SerializerOptions) { AllowOutOfOrderMetadataProperties = true };
+```
 
 ### Custom Type Generator
 

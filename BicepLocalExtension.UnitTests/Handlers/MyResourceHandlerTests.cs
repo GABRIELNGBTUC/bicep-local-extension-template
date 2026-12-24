@@ -143,5 +143,22 @@ public class MyResourceHandlerTests
         result!.Name.Should().Be("hello");
         result.Operation.Should().Be(OperationType.Uppercase);
     }
-}
 
+    [TestMethod]
+    public async Task Delete_IsNotImplemented()
+    {
+        // Arrange
+        var reference = new ResourceReference
+        {
+            Type = _handler.Type,
+            Identifiers = JsonSerializer.Serialize(new MyResourceIdentifiers("MyResourceName"), _jsonOptions)
+        };
+
+        // Act
+        var response = await _handler.Delete(reference, CancellationToken.None);
+
+        // Assert
+        response.Resource.Should().BeNull();
+        response.ErrorData.Should().NotBeNull();
+    }
+}

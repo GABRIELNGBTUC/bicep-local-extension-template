@@ -1,8 +1,6 @@
 ﻿using System.Collections;
-using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.ComponentModel.DataAnnotations;
-using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Text;
 using System.Text.Json.Serialization;
@@ -67,11 +65,10 @@ public class CustomTypeProvider : ITypeProvider
 
 public sealed class CustomTypeGenerator : ITypeDefinitionBuilder
 {
-    private readonly HashSet<Type> visited;
     private readonly ITypeProvider typeProvider;
     private readonly IDictionary<Type, Func<TypeBase>> typeToTypeBaseMap;
 
-    private readonly ConcurrentDictionary<Type, TypeBase> typeCache;
+    private readonly Dictionary<TypeCacheKey, TypeBase> typeCache;
     private readonly string name;
     private readonly string version;
     private readonly bool isSingleton;
@@ -102,8 +99,7 @@ public sealed class CustomTypeGenerator : ITypeDefinitionBuilder
             ? throw new ArgumentException(nameof(typeToTypeBaseMap))
             : typeToTypeBaseMap;
 
-        this.visited = new HashSet<Type>();
-        this.typeCache = new ConcurrentDictionary<Type, TypeBase>();
+        this.typeCache = new Dictionary<TypeCacheKey, TypeBase>();
     }
 
     /// <summary>
@@ -122,14 +118,13 @@ public sealed class CustomTypeGenerator : ITypeDefinitionBuilder
     {
         var typesJsonPath = "types.json";
         var resourceTypes = typeProvider.GetResourceTypes()
-            .Select(x => GenerateResource(factory, typeCache, x.type, x.attribute))
+            .Select(x => GenerateResource(x.type, x.attribute))
             .ToDictionary(rt => rt.Name, rt => new CrossFileTypeReference(typesJsonPath, factory.GetIndex(rt)));
 
         CrossFileTypeReference? config = null;
         if (configurationType is not null)
         {
-            var configReference = factory.AddOrGetReference(GenerateForRecord(factory, typeCache, configurationType));
-            config = new CrossFileTypeReference(typesJsonPath, factory.GetIndex(configReference.Type));
+            config = new CrossFileTypeReference(typesJsonPath, factory.GetIndex(ResolveObjectType(configurationType)));
         }
 
         var index = new TypeIndex(
@@ -147,289 +142,200 @@ public sealed class CustomTypeGenerator : ITypeDefinitionBuilder
             }.ToImmutableDictionary());
     }
 
-    private ResourceType GenerateResource(TypeFactory typeFactory, ConcurrentDictionary<Type, TypeBase> typeCache,
-        Type type, ResourceTypeAttribute attribute)
-        => (ResourceType) typeFactory.AddOrGetReference(new ResourceType(
+    private ResourceType GenerateResource(Type type, ResourceTypeAttribute attribute)
+        => factory.Create(() => new ResourceType(
             name: attribute.FullName,
-            body: typeFactory.GetReference(typeFactory.AddOrGetReference(GenerateForRecord(typeFactory, typeCache, type)).Type),
+            body: factory.GetReference(ResolveObjectType(type)),
             functions: null,
             writableScopes_in: ScopeType.All,
-            readableScopes_in: ScopeType.All)).Type;
+            readableScopes_in: ScopeType.All));
 
-    private TypeBase GenerateForRecord(TypeFactory factory, ConcurrentDictionary<Type, TypeBase> typeCache, Type type)
+    /// <summary>
+    /// Converts a .NET type to a Bicep type. Used for properties, collection elements and dictionary values.
+    /// </summary>
+    /// <param name="type">The .NET type to convert</param>
+    /// <param name="annotation">The annotation of the property using the type. Its string constraints also apply to the strings inside collections.</param>
+    private TypeBase ResolveType(Type type, ExtendedTypePropertyAttribute annotation)
     {
-        var typeProperties = new Dictionary<string, ObjectTypeProperty>();
+        // The constraints are part of the key: two properties of the same .NET type can have different ones
+        var key = new TypeCacheKey(type, annotation.IsSecure, annotation.MinLength, annotation.MaxLength,
+            annotation.Pattern);
 
-        // Handle discriminated types
-        if (!visited.Contains(type) && type.GetCustomAttribute<JsonPolymorphicAttribute>() is { } polymorphicAttribute
-                                    && type.GetCustomAttributes<JsonDerivedTypeAttribute>() is
-                                        { } derivedTypesAttribute)
+        if (typeCache.TryGetValue(key, out var cachedType))
         {
-            visited.Add(type);
-            var baseProperties = (ObjectType)GenerateForRecord(factory, typeCache, type);
-            var discriminatorName = polymorphicAttribute.TypeDiscriminatorPropertyName!;
-            var childTypesDictionary = new Dictionary<string, ITypeReference>();
-            foreach (var derivedType in derivedTypesAttribute)
-            {
-                string? typeDiscriminator = derivedType.TypeDiscriminator?.ToString();
-                if (typeDiscriminator is null)
-                {
-                    throw new ArgumentNullException(nameof(derivedType.TypeDiscriminator),
-                        "The type discriminator property from JsonDerivedTypeAttribute cannot be null.");
-                }
-                else
-                {
-                    var discriminatedTypeProperties = typeCache.GetOrAdd(derivedType.DerivedType,
-                        _ => (ObjectType)GenerateForRecord(factory, typeCache, derivedType.DerivedType));
-                    var concreteDiscriminatedTypeProperties = (ObjectType)discriminatedTypeProperties;
-                    var discriminatorTypeReference =
-                        factory.AddOrGetReference(new StringLiteralType(typeDiscriminator));
-                    var newProperties = concreteDiscriminatedTypeProperties.Properties
-                        .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
-
-                    foreach (var basePropertyName in baseProperties.Properties.Keys)
-                    {
-                        if (!string.Equals(basePropertyName, discriminatorName, StringComparison.Ordinal))
-                        {
-                            newProperties.Remove(basePropertyName);
-                        }
-                    }
-
-                    newProperties[discriminatorName] = new ObjectTypeProperty(
-                        discriminatorTypeReference,
-                        ObjectTypePropertyFlags.Required,
-                        "The discriminator for derived types.");
-
-                    var newObjectType = new ObjectType(concreteDiscriminatedTypeProperties.Name,
-                        newProperties
-                            .ToImmutableDictionary(),
-                        concreteDiscriminatedTypeProperties.AdditionalProperties);
-
-                    childTypesDictionary.Add(derivedType.DerivedType.Name, factory.AddOrGetReference(newObjectType));
-                }
-            }
-
-            var typeReference = typeCache.GetOrAdd(type, _ => factory.AddOrGetReference(new DiscriminatedObjectType(
-                type.Name,
-                discriminatorName,
-                baseProperties.Properties,
-                childTypesDictionary)).Type);
-
-            // We return here since we already explored the base and derived types
-            return typeReference;
+            return cachedType;
         }
 
-        foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
-        {
-            var annotation = property.GetCustomAttributes<ExtendedTypePropertyAttribute>(true).FirstOrDefault()
-                             ?? new ExtendedTypePropertyAttribute(null);
-            
-            var propertyType = property.PropertyType;
-            if (propertyType.IsGenericType
-                && propertyType.GetGenericTypeDefinition() == typeof(Nullable<>)
-                && propertyType.GetGenericArguments()[0].IsEnum is false)
-            {
-                propertyType = propertyType.GetGenericArguments()[0];
-            }
+        TypeBase resolvedType;
 
-            // Compare against the containing type (self-reference), not arbitrary property types
-            if (visited.Contains(type) &&
-                propertyType == type &&
-                typeCache.TryGetValue(type, out var containingTypeRef))
-            {
-                typeProperties[CamelCase(property.Name)] = new ObjectTypeProperty(
-                    factory.AddOrGetReference(containingTypeRef),
-                    annotation?.Flags ?? ObjectTypePropertyFlags.None,
-                    annotation?.Description);
-                continue;
-            }
-
-            
-            var isNullable = annotation?.IsNullable ?? false;
-            var minimumLengthAttribute = property.GetCustomAttribute<MinLengthAttribute>(false);
-            var maximumLengthAttribute = property.GetCustomAttribute<MaxLengthAttribute>(false);
-            var patternAttribute = property.GetCustomAttribute<BicepStringPatternAttribute>(false);
-            annotation?.MergeStringPropertyAttribute(maximumLengthAttribute, minimumLengthAttribute, patternAttribute);
-
-            //We will generate nullable generics as non-nullable and convert it into a union type with NullType
-            if (propertyType.IsGenericType
-                && propertyType.GetGenericTypeDefinition() == typeof(Nullable<>)
-                && propertyType.GetGenericArguments()[0].IsEnum is false)
-            {
-                propertyType = propertyType.GetGenericArguments()[0];
-                //We ignore strings since we cannot differentiate from string and string?
-                //Nullability must be set through the necessary attribute for strings
-                if (propertyType != typeof(string))
-                {
-                    isNullable = true;
-                }
-            }
-
-            TypeBase? typeReference = null;
-
-            if (!TryResolveTypeReference(propertyType, annotation, out typeReference))
-            {
-                if (propertyType.IsGenericType && propertyType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
-                {
-                    visited.Add(propertyType);
-                    var genericArguments = propertyType.GetGenericArguments();
-                    if (genericArguments.Length != 2)
-                    {
-                        throw new ArgumentException("Dictionary must have exactly two generic arguments");
-                    }
-
-                    if (genericArguments[0] != typeof(string))
-                    {
-                        throw new ArgumentException("Dictionary must have a string as key");
-                    }
-
-                    var valueType = genericArguments[1];
-                    ITypeReference additionalPropertiesReference;
-                    if (!valueType.IsPrimitive && valueType != typeof(string))
-                    {
-                        additionalPropertiesReference =
-                            factory.AddOrGetReference(typeCache.GetOrAdd(valueType,
-                                _ => GenerateForRecord(factory, typeCache, valueType)));
-                    }
-                    else
-                    {
-                        if (valueType == typeof(bool))
-                        {
-                            additionalPropertiesReference = factory.AddOrGetReference(
-                                new BooleanType()
-                            );
-                        }
-                        else if (valueType == typeof(int))
-                        {
-                            additionalPropertiesReference = factory.AddOrGetReference(
-                                new IntegerType());
-                        }
-                        else
-                        {
-                            additionalPropertiesReference = factory.AddOrGetReference(
-                                new StringType(
-                                    annotation?.IsSecure,
-                                    annotation?.MinLength,
-                                    annotation?.MaxLength,
-                                    annotation?.Pattern
-                                ));
-                        }
-                    }
-
-                    var typeName = $"Dictionary<string, {valueType.Name}>";
-                    typeReference = factory.AddOrGetReference(typeCache.GetOrAdd(propertyType, _ => new ObjectType(typeName,
-                        new Dictionary<string, ObjectTypeProperty>(),
-                        additionalPropertiesReference))).Type;
-                }
-
-                else if (propertyType != typeof(string) && typeof(IEnumerable).IsAssignableFrom(propertyType))
-                {
-                    // protect against infinite recursion
-                    visited.Add(property.PropertyType);
-
-                    Type? elementType = null;
-                    if (propertyType.IsArray)
-                    {
-                        elementType = propertyType.GetElementType();
-                    }
-                    else if (propertyType.IsGenericType &&
-                             propertyType.GetGenericTypeDefinition() == typeof(IEnumerable<>))
-                    {
-                        elementType = propertyType.GetGenericArguments()[0];
-                    }
-
-                    if (elementType is null)
-                    {
-                        throw new NotImplementedException($"Unsupported collection type {elementType}");
-                    }
-
-                    if (!TryResolveTypeReference(elementType, annotation, out var elementTypeReference))
-                    {
-                        elementTypeReference = typeCache.GetOrAdd(elementType,
-                            _ => factory.AddOrGetReference(GenerateForRecord(factory, typeCache, elementType)).Type);
-                    }
-
-                    typeReference = typeCache.GetOrAdd(propertyType,
-                        _ => factory.AddOrGetReference(new ArrayType(factory.GetReference(elementTypeReference))).Type);
-                }
-                else if (propertyType.IsClass)
-                {
-                    visited.Add(property.PropertyType);
-
-                    typeReference = typeCache.GetOrAdd(propertyType,
-                        _ => factory.AddOrGetReference(GenerateForRecord(factory, typeCache, propertyType)).Type);
-                }
-                else if (propertyType.IsGenericType &&
-                         propertyType.GetGenericTypeDefinition() == typeof(Nullable<>) &&
-                         propertyType.GetGenericArguments()[0] is { IsEnum: true } enumType)
-                {
-                    var enumMembers = enumType.GetEnumNames()
-                        .Select(x => factory.AddOrGetReference(new StringLiteralType(x)).Type)
-                        .Select(x => factory.GetReference(x))
-                        .ToImmutableArray();
-
-                    typeReference = typeCache.GetOrAdd(propertyType,
-                        _ => factory.AddOrGetReference(new UnionType(enumMembers)).Type);
-                }
-                else if (propertyType is { IsEnum: true } enumTypeNonNullable)
-                {
-                    var enumMembers = enumTypeNonNullable.GetEnumNames()
-                        .Select(x => factory.AddOrGetReference(new StringLiteralType(x)).Type)
-                        .Select(x => factory.GetReference(x))
-                        .ToImmutableArray();
-
-                    typeReference = typeCache.GetOrAdd(propertyType,
-                        _ => factory.AddOrGetReference(new UnionType(enumMembers)).Type);
-                }
-
-                else
-                {
-                    throw new NotImplementedException($"Unsupported property type {propertyType}");
-                }
-            }
-
-            if (isNullable)
-            {
-                var unionType = factory.AddOrGetReference(new UnionType([
-                    factory.GetReference(typeReference),
-                    factory.AddOrGetReference(new NullType())
-                ]));
-                typeReference = unionType.Type;
-            }
-
-            typeProperties[CamelCase(property.Name)] = new ObjectTypeProperty(
-                factory.GetReference(typeReference),
-                annotation?.Flags ?? ObjectTypePropertyFlags.None,
-                annotation?.Description);
-        }
-
-        return new ObjectType(
-            $"{type.Name}",
-            typeProperties,
-            null);
-    }
-
-    private bool TryResolveTypeReference(Type type, ExtendedTypePropertyAttribute? annotation,
-        [NotNullWhen(true)] out TypeBase? typeReference)
-    {
-        typeReference = null;
         if (type == typeof(string))
         {
-            //TODO: Find a way to make strings compatible with the type cache
-            typeReference = factory.AddOrGetReference(new StringType(
-                sensitive: annotation?.IsSecure,
-                minLength: annotation?.MinLength,
-                maxLength: annotation?.MaxLength,
-                pattern: annotation?.Pattern)).Type;
+            resolvedType = factory.Create(() => new StringType(
+                sensitive: annotation.IsSecure,
+                minLength: annotation.MinLength,
+                maxLength: annotation.MaxLength,
+                pattern: annotation.Pattern));
         }
         else if (typeToTypeBaseMap.TryGetValue(type, out var typeFunc))
         {
-            typeReference = typeCache.GetOrAdd(type, _ => factory.Create(typeFunc));
+            resolvedType = factory.Create(typeFunc);
+        }
+        else if (Nullable.GetUnderlyingType(type) is { } underlyingType)
+        {
+            // A nullable enum only means that the property can be omitted: it stays a plain union of its members
+            resolvedType = underlyingType.IsEnum
+                ? ResolveType(underlyingType, annotation)
+                : CreateNullableType(ResolveType(underlyingType, annotation));
+        }
+        else if (type.IsEnum)
+        {
+            var enumMembers = type.GetEnumNames()
+                .Select(x => factory.AddOrGetReference(new StringLiteralType(x)))
+                .ToImmutableArray();
+
+            resolvedType = factory.Create(() => new UnionType(enumMembers));
+        }
+        else if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            var genericArguments = type.GetGenericArguments();
+            if (genericArguments[0] != typeof(string))
+            {
+                throw new ArgumentException("Dictionary must have a string as key");
+            }
+
+            var valueReference = factory.GetReference(ResolveType(genericArguments[1], annotation));
+            resolvedType = factory.Create(() => new ObjectType(
+                $"Dictionary<string, {genericArguments[1].Name}>",
+                new Dictionary<string, ObjectTypeProperty>(),
+                valueReference));
+        }
+        else if (typeof(IEnumerable).IsAssignableFrom(type))
+        {
+            var elementType = GetElementType(type)
+                              ?? throw new NotImplementedException($"Unsupported collection type {type}");
+
+            var elementReference = factory.GetReference(ResolveType(elementType, annotation));
+            resolvedType = factory.Create(() => new ArrayType(elementReference));
+        }
+        else if (type.IsClass)
+        {
+            return ResolveObjectType(type);
+        }
+        else
+        {
+            throw new NotImplementedException($"Unsupported property type {type}");
         }
 
-        return typeReference is not null;
+        typeCache[key] = resolvedType;
+        return resolvedType;
     }
 
+    /// <summary>
+    /// Converts a class to an object type, or to a discriminated object type when it is polymorphic.
+    /// </summary>
+    /// <remarks>
+    /// The type is cached before its properties are resolved, so that recursive models reference it instead of
+    /// being explored endlessly.
+    /// </remarks>
+    private TypeBase ResolveObjectType(Type type)
+    {
+        var key = new TypeCacheKey(type);
+        if (typeCache.TryGetValue(key, out var cachedType))
+        {
+            return cachedType;
+        }
+
+        var properties = new Dictionary<string, ObjectTypeProperty>();
+
+        if (type.GetCustomAttribute<JsonPolymorphicAttribute>() is not { } polymorphicAttribute)
+        {
+            var objectType = factory.Create(() => new ObjectType(type.Name, properties, null));
+            typeCache[key] = objectType;
+            AddProperties(type, properties);
+            return objectType;
+        }
+
+        var discriminatorName = polymorphicAttribute.TypeDiscriminatorPropertyName!;
+        var elements = new Dictionary<string, ITypeReference>();
+        var discriminatedType = factory.Create(() =>
+            new DiscriminatedObjectType(type.Name, discriminatorName, properties, elements));
+        typeCache[key] = discriminatedType;
+        AddProperties(type, properties);
+
+        foreach (var derivedType in type.GetCustomAttributes<JsonDerivedTypeAttribute>())
+        {
+            elements.Add(derivedType.DerivedType.Name,
+                factory.GetReference(CreateDiscriminatedMember(derivedType, discriminatorName, properties.Keys)));
+        }
+
+        return discriminatedType;
+    }
+
+    private ObjectType CreateDiscriminatedMember(JsonDerivedTypeAttribute derivedType, string discriminatorName,
+        IEnumerable<string> basePropertyNames)
+    {
+        var typeDiscriminator = derivedType.TypeDiscriminator?.ToString()
+                                ?? throw new ArgumentNullException(nameof(derivedType.TypeDiscriminator),
+                                    "The type discriminator property from JsonDerivedTypeAttribute cannot be null.");
+
+        var properties = new Dictionary<string, ObjectTypeProperty>();
+        AddProperties(derivedType.DerivedType, properties);
+
+        // The base properties are declared once, on the discriminated type
+        foreach (var basePropertyName in basePropertyNames)
+        {
+            properties.Remove(basePropertyName);
+        }
+
+        properties[discriminatorName] = new ObjectTypeProperty(
+            factory.AddOrGetReference(new StringLiteralType(typeDiscriminator)),
+            ObjectTypePropertyFlags.Required,
+            "The discriminator for derived types.");
+
+        return factory.Create(() => new ObjectType(derivedType.DerivedType.Name, properties, null));
+    }
+
+    private void AddProperties(Type type, Dictionary<string, ObjectTypeProperty> properties)
+    {
+        foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            var annotation = property.GetCustomAttribute<ExtendedTypePropertyAttribute>(true)
+                             ?? new ExtendedTypePropertyAttribute(null);
+
+            annotation.MergeStringPropertyAttribute(
+                property.GetCustomAttribute<MaxLengthAttribute>(false),
+                property.GetCustomAttribute<MinLengthAttribute>(false),
+                property.GetCustomAttribute<BicepStringPatternAttribute>(false));
+
+            var propertyType = ResolveType(property.PropertyType, annotation);
+
+            // Nullable reference types cannot be detected from the property type, hence the attribute
+            var isAlreadyNullable = Nullable.GetUnderlyingType(property.PropertyType) is { IsEnum: false };
+            if (annotation.IsNullable && !isAlreadyNullable)
+            {
+                propertyType = CreateNullableType(propertyType);
+            }
+
+            properties[CamelCase(property.Name)] = new ObjectTypeProperty(
+                factory.GetReference(propertyType),
+                annotation.Flags,
+                annotation.Description);
+        }
+    }
+
+    private UnionType CreateNullableType(TypeBase type)
+    {
+        var nullReference = factory.AddOrGetReference(new NullType());
+        return factory.Create(() => new UnionType([factory.GetReference(type), nullReference]));
+    }
+
+    private static Type? GetElementType(Type collectionType)
+        => collectionType.IsArray
+            ? collectionType.GetElementType()
+            : collectionType.GetInterfaces()
+                .Append(collectionType)
+                .FirstOrDefault(x => x.IsGenericType && x.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+                ?.GetGenericArguments()[0];
 
     private string GetString(Action<Stream> streamWriteFunc)
     {
@@ -441,4 +347,11 @@ public sealed class CustomTypeGenerator : ITypeDefinitionBuilder
 
     private static string CamelCase(string input)
         => $"{input[..1].ToLowerInvariant()}{input[1..]}";
+
+    private readonly record struct TypeCacheKey(
+        Type Type,
+        bool IsSecure = false,
+        int? MinLength = null,
+        int? MaxLength = null,
+        string? Pattern = null);
 }

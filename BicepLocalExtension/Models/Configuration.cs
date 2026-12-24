@@ -13,13 +13,15 @@ public enum AuthenticationMode
 }
 
 //Only compatible with the custom type generator under the "Generator" folder
+//Handlers reading the configuration must accept the discriminator at any position, see "Polymorphic models" in AGENTS.md
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "authenticationMode")]
 [JsonDerivedType(typeof(ApiKeyConfiguration), typeDiscriminator: nameof(AuthenticationMode.ApiKey))]
 [JsonDerivedType(typeof(AzureCliConfiguration), typeDiscriminator: nameof(AuthenticationMode.AzureCli))]
 [JsonDerivedType(typeof(ManagedIdentityConfiguration), typeDiscriminator: nameof(AuthenticationMode.ManagedIdentity))]
 public record Configuration(
     [property: ExtendedTypeProperty(null, ObjectTypePropertyFlags.Required),
-    JsonConverter(typeof(JsonStringEnumConverter))]
+    // Already written and read by System.Text.Json as the type discriminator
+    JsonIgnore]
     AuthenticationMode AuthenticationMode);
 public record ApiKeyConfiguration(
     [property: ExtendedTypeProperty(null, ObjectTypePropertyFlags.Required, true),
